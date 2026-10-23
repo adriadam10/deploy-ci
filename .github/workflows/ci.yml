@@ -1,0 +1,71 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Daily check for Alpine package updates
+    - cron: "23 5 * * *"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Alpine release and pending updates
+        id: alpine
+        run: |
+          release=$(sed -nE 's/^FROM alpine:([0-9]+\.[0-9]+)$/\1/p' Dockerfile)
+          [[ -n $release ]] || { echo "Dockerfile has no 'FROM alpine:X.Y' line"; exit 1; }
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          # The scheduled run only builds when the published image has packages to upgrade
+          # (a missing image also fails the check and gets built)
+          if [[ "${{ github.event_name }}" == schedule ]] \
+              && docker run --rm "${IMAGE,,}:$release" sh -c \
+                  'apk update -q && pending=$(apk list --upgradable) && echo "$pending" && [ -z "$pending" ]'; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Alpine $release image already up to date"
+          fi
+      - uses: docker/setup-qemu-action@v4
+        if: steps.alpine.outputs.skip != 'true'
+      - uses: docker/setup-buildx-action@v4
+        if: steps.alpine.outputs.skip != 'true'
+      - uses: docker/metadata-action@v6
+        if: steps.alpine.outputs.skip != 'true'
+        id: meta
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ steps.alpine.outputs.release }},enable={{is_default_branch}}
+            type=sha,format=short
+      - uses: docker/login-action@v4
+        if: steps.alpine.outputs.skip != 'true' && github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # No layer cache: a cached apk layer would keep the old packages, and the build
+      # is a single apk call anyway
+      - uses: docker/build-push-action@v7
+        if: steps.alpine.outputs.skip != 'true'
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          pull: true
+          no-cache: true
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
